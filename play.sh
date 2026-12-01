@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Open a file or URL in mpv with fc-scopes. No other player.
+# YouTube cookies: YTDLP_COOKIES_FROM_BROWSER=safari ./play.sh 'URL'
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+URL="${1:?usage: play.sh URL-or-file}"
+
+LIVE=0
+case "$URL" in
+  *youtube.com*|*youtu.be*|*/live*|ytsearch*)
+    if command -v yt-dlp >/dev/null 2>&1; then
+      status="$(yt-dlp --no-warnings --no-playlist --socket-timeout 8 --print live_status "$URL" 2>/dev/null || true)"
+      case "$status" in
+        is_live|is_upcoming) LIVE=1 ;;
+      esac
+    fi
+    ;;
+esac
+
+args=(
+  --force-window=immediate
+  --script="$HERE/fc-scopes.lua"
+  --ytdl-format='b[height<=720]/best[height<=720]/b/best'
+)
+if [[ -n "${YTDLP_COOKIES:-}" ]]; then
+  args+=(--ytdl-raw-options="cookies=${YTDLP_COOKIES}")
+elif [[ -n "${YTDLP_COOKIES_FROM_BROWSER:-}" ]]; then
+  args+=(--ytdl-raw-options="cookies-from-browser=${YTDLP_COOKIES_FROM_BROWSER}")
+fi
+if [[ "$LIVE" -eq 1 ]]; then
+  echo "live: cache-pause off"
+  args+=(
+    --script-opts=fc-scopes-live=yes
+    --cache-pause=no
+    --cache-pause-initial=no
+    --demuxer-readahead-secs=4
+    --cache-secs=15
+  )
+fi
+
+exec mpv "${args[@]}" "$URL"
