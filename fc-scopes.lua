@@ -333,7 +333,7 @@ end
 -- at the producer's live edge again. cache-pause stays off.
 local function hop_live(why)
     local now = mp.get_time()
-    if why ~= 'key' and (now - hop_at) < 8 then return end
+    if why ~= 'key' and why ~= 'eof' and (now - hop_at) < 8 then return end
     if why ~= 'key' and mp.get_property_bool('pause') then return end
     local pos = mp.get_property_number('time-pos')
     local dur = mp.get_property_number('duration')
@@ -421,6 +421,21 @@ local function unstick()
     mp.msg.info('cache-pause off (live edge)')
 end
 
+local eof_reloads = 0
+
+-- At the live head a dry buffer must wait for the next segment.
+-- cache-pause off is what quit the hop with End of file.
+local function hold_edge()
+    if not opts.live then return end
+    pcall(mp.set_property, 'keep-open', 'yes')
+    local rem = mp.get_property_number('time-remaining')
+    local dur = mp.get_property_number('duration')
+    if dur and rem and rem < 4 then
+        pcall(mp.set_property_bool, 'cache-pause', true)
+        pcall(mp.set_property_number, 'cache-pause-wait', 0.4)
+    end
+end
+
 local function update()
     if not opts.enable then
         ov.data = ''
@@ -439,6 +454,7 @@ local function update()
         or mp.get_property_number('estimated-vf-fps')
         or 30
     unstick()
+    hold_edge()
     local paused = mp.get_property_bool('pause')
     local caching_now = mp.get_property_bool('paused-for-cache')
     maybe_auto_hop(pos, paused, caching_now)
@@ -633,4 +649,14 @@ mp.add_key_binding('1', 'chunk-10', function() start_chunk(10) end)
 mp.add_key_binding('2', 'chunk-30', function() start_chunk(30) end)
 mp.add_key_binding('3', 'chunk-60', function() start_chunk(60) end)
 mp.add_key_binding('h', 'live-hop', function() hop_live('key') end)
+mp.observe_property('eof-reached', 'bool', function(_, val)
+    if not val or not opts.live or not opts.hop then return end
+    if eof_reloads >= 2 then
+        pcall(mp.set_property, 'keep-open', 'yes')
+        mp.msg.info('live hop hold at end')
+        return
+    end
+    eof_reloads = eof_reloads + 1
+    hop_live('eof')
+end)
 update()

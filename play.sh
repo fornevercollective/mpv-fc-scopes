@@ -46,6 +46,7 @@ if [[ "$LIVE" -eq 1 ]]; then
   echo "live: cache-pause off"
   args+=(
     --script-opts=fc-scopes-live=yes
+    --keep-open=yes
     --cache-pause=no
     --cache-pause-initial=no
     --demuxer-readahead-secs=4
