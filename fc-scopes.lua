@@ -13,7 +13,7 @@
 --   data_h=80         strip under the picture
 --
 -- Keys (overridable in input.conf):
---   c  toggle record     1  10s     2  30s     3  60s
+--   c  toggle record     1  10s     2  30s     3  60s     h  live hop
 -- Chunks: ~/Movies/fc-watch-chunks/chunk-YYYYMMDD-HHMMSS.ts
 --
 -- The filter graph is installed by this script. Do not also pass
@@ -49,6 +49,8 @@ local opts = {
     wave_h = 150,
     wave_w = 256,
     data_h = 80,
+    hop = true,
+    hop_behind = 8,
 }
 options.read_options(opts, 'fc-scopes')
 
@@ -210,6 +212,12 @@ local live_ok = true
 local good_run = 0
 local bad_run = 0
 local locked = false
+local hop_at = 0
+local hop_msg = ''
+local hop_msg_until = 0
+local hopped_file = false
+local stall_pos = nil
+local stall_wall = nil
 
 local function at_live_edge()
     if opts.live then return true end
@@ -306,6 +314,101 @@ local function stream_line(fps, fw)
         res, vf, fmt, inn, rate(vb), rate(ab), buf_s, drop)
 end
 
+local function reset_lock()
+    last_pos = nil
+    last_wall = nil
+    live_anchor_pos = nil
+    live_anchor_wall = nil
+    live_ok = true
+    good_run = 0
+    bad_run = 0
+    locked = false
+    last_state = nil
+    stall_pos = nil
+    stall_wall = nil
+end
+
+-- Jump to the newest media we have. A known DVR end wins. Otherwise the
+-- demuxer cache head. If nothing is ahead, reopen the URL so HLS starts
+-- at the producer's live edge again. cache-pause stays off.
+local function hop_live(why)
+    local now = mp.get_time()
+    if why ~= 'key' and (now - hop_at) < 8 then return end
+    if why ~= 'key' and mp.get_property_bool('pause') then return end
+    local pos = mp.get_property_number('time-pos')
+    local dur = mp.get_property_number('duration')
+    local rem = mp.get_property_number('time-remaining')
+    local buf = mp.get_property_number('demuxer-cache-duration') or 0
+    local cache_time = mp.get_property_number('demuxer-cache-time')
+    hop_at = now
+    hopped_file = true
+    reset_lock()
+    pcall(mp.set_property_bool, 'cache-pause', false)
+    pcall(mp.set_property_bool, 'cache-pause-initial', false)
+    pcall(mp.set_property_number, 'cache-secs', 6)
+    pcall(mp.set_property_number, 'demuxer-readahead-secs', 3)
+
+    local function note(text)
+        hop_msg = text
+        hop_msg_until = now + 2.5
+        mp.msg.info('live hop ' .. text)
+    end
+
+    if dur and dur > 1 and rem and rem > 1.5 then
+        mp.commandv('seek', string.format('%.3f', math.max(0, dur - 0.4)), 'absolute+keyframes')
+        note(string.format('dvr +%.0fs', rem))
+        return
+    end
+    if cache_time and pos and (cache_time - pos) > 0.8 then
+        mp.commandv('seek', string.format('%.3f', cache_time - 0.25), 'absolute+keyframes')
+        note(string.format('edge +%.1fs', cache_time - pos))
+        return
+    end
+    if buf > 0.8 then
+        mp.commandv('seek', string.format('%.3f', math.max(0.3, buf - 0.25)), 'relative+keyframes')
+        note(string.format('edge +%.1fs', buf))
+        return
+    end
+    local path = mp.get_property('path')
+    if path and path ~= '' then
+        if rec_file then stop_chunk() end
+        mp.commandv('loadfile', path, 'replace')
+        note('reload')
+        return
+    end
+    note('no edge')
+end
+
+local function maybe_auto_hop(pos, paused, caching)
+    if not opts.hop then return end
+    if paused or pos == nil then return end
+    local now = mp.get_time()
+    if caching then
+        stall_pos, stall_wall = nil, nil
+        return
+    end
+    local dur = mp.get_property_number('duration')
+    local rem = mp.get_property_number('time-remaining')
+    local buf = mp.get_property_number('demuxer-cache-duration') or 0
+    -- A live DVR often opens at the start. That is not the edge, so the
+    -- hop has to run before at_live_edge() becomes true.
+    local behind = dur and rem and rem > (opts.hop_behind or 8)
+    local liveish = opts.live or at_live_edge()
+    if not liveish then return end
+    if not hopped_file and pos > 0.4 and (behind or buf >= 5) then
+        hop_live(behind and 'behind' or 'open')
+        return
+    end
+    if stall_pos == nil or math.abs(pos - stall_pos) >= 0.15 then
+        stall_pos, stall_wall = pos, now
+        return
+    end
+    if stall_wall and (now - stall_wall) >= 2.5 then
+        stall_pos, stall_wall = pos, now
+        hop_live('stall')
+    end
+end
+
 local function unstick()
     if cache_released then return end
     if mp.get_property_bool('pause') then return end
@@ -337,6 +440,8 @@ local function update()
         or 30
     unstick()
     local paused = mp.get_property_bool('pause')
+    local caching_now = mp.get_property_bool('paused-for-cache')
+    maybe_auto_hop(pos, paused, caching_now)
     local caching = mp.get_property_bool('paused-for-cache')
     local av = mp.get_property_number('avsync')
     local wall = mp.get_time()
@@ -439,9 +544,12 @@ local function update()
     end
     local feed = string.format('%s  %s  %s', state, zulu(), stats)
     local keys = string.format(
-        'PIPE  [c] toggle   [1] 10s   [2] 30s   [3] 60s   %s   %s',
+        'PIPE  [c] toggle   [1] 10s   [2] 30s   [3] 60s   [h] hop   %s   %s',
         pipe, shown_dir
     )
+    if mp.get_time() < hop_msg_until and hop_msg ~= '' then
+        keys = 'HOP ' .. hop_msg .. '   ' .. keys
+    end
 
     local data_y = mt + fh - data_h
     local data_fs = text_fs(keys, math.max(80, fw - math.floor(24 * scale)), math.max(16, math.floor(data_h * 0.34)), 13)
@@ -514,6 +622,8 @@ mp.observe_property('track-list', 'native', apply_graph)
 mp.register_event('seek', update)
 mp.register_event('playback-restart', update)
 mp.register_event('file-loaded', function()
+    hopped_file = false
+    reset_lock()
     ensure_chunk_dir()
     apply_graph()
 end)
@@ -522,4 +632,5 @@ mp.add_key_binding('c', 'chunk-toggle', toggle_chunk)
 mp.add_key_binding('1', 'chunk-10', function() start_chunk(10) end)
 mp.add_key_binding('2', 'chunk-30', function() start_chunk(30) end)
 mp.add_key_binding('3', 'chunk-60', function() start_chunk(60) end)
+mp.add_key_binding('h', 'live-hop', function() hop_live('key') end)
 update()

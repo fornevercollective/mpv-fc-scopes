@@ -53,6 +53,7 @@ YTDLP_COOKIES_FROM_BROWSER=safari ./play.sh 'https://www.youtube.com/watch?v=VID
 | `1` | record 10 seconds |
 | `2` | record 30 seconds |
 | `3` | record 60 seconds |
+| `h` | hop to the live edge and re-lock |
 
 Rebind in `~/.config/mpv/input.conf`:
 
@@ -61,6 +62,7 @@ c script-binding fc-scopes/chunk-toggle
 1 script-binding fc-scopes/chunk-10
 2 script-binding fc-scopes/chunk-30
 3 script-binding fc-scopes/chunk-60
+h script-binding fc-scopes/live-hop
 ```
 
 ## Options
@@ -74,7 +76,11 @@ parade_h=120
 wave_h=150
 wave_w=256
 data_h=80
+hop=yes
+hop_behind=8
 ```
+
+`h` seeks to the live edge (the DVR end, or the demuxer cache head) and the lock starts over. On a live file the script also hops once when the buffer is past 5 seconds, and again if the picture stalls. `hop=no` leaves only the key. `hop_behind` is how many seconds behind a known DVR end counts as late.
 
 `live=yes` treats the file as a live edge. The script also detects a live edge on its own. Put `osc=no` in `~/.config/mpv/mpv.conf` if the on-screen controller covers the data strip.
 

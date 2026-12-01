@@ -17,9 +17,14 @@ esac
 
 LIVE=0
 case "$URL" in
+  *x.com/i/broadcasts/*|*twitter.com/i/broadcasts/*)
+    # These open as a long DVR. Treat them as live without waiting on a probe
+    # so the scope script can hop to the edge.
+    LIVE=1
+    ;;
   *youtube.com*|*youtu.be*|*x.com/*|*twitter.com/*|*/live*|ytsearch*)
     if command -v yt-dlp >/dev/null 2>&1; then
-      status="$(yt-dlp --no-warnings --no-playlist --socket-timeout 8 --print live_status "$URL" 2>/dev/null || true)"
+      status="$(yt-dlp --no-warnings --no-playlist --socket-timeout 15 --print live_status "$URL" 2>/dev/null || true)"
       case "$status" in
         is_live|is_upcoming) LIVE=1 ;;
       esac
