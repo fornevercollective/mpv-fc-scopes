@@ -39,7 +39,7 @@ YouTube and other sites go through mpv's own yt-dlp hook:
 YTDLP_COOKIES_FROM_BROWSER=safari ./play.sh 'https://www.youtube.com/watch?v=VIDEO'
 ```
 
-`play.sh` turns cache-pause off when yt-dlp reports `is_live` or `is_upcoming`. A public file needs no cookies:
+`play.sh` turns cache-pause off when yt-dlp reports `is_live` or `is_upcoming`. An `x.com` or `twitter.com` URL is probed the same way, and uses Safari cookies when no cookie variable is set. A public file needs no cookies:
 
 ```bash
 ./play.sh your-file.mp4

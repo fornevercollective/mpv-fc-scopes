@@ -5,9 +5,19 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 URL="${1:?usage: play.sh URL-or-file}"
 
+# X broadcasts and media tabs need a logged-in browser. Safari is the
+# same default the watch pop-out uses when no cookie env is set.
+case "$URL" in
+  *x.com/*|*twitter.com/*)
+    if [[ -z "${YTDLP_COOKIES:-}" && -z "${YTDLP_COOKIES_FROM_BROWSER:-}" ]]; then
+      export YTDLP_COOKIES_FROM_BROWSER=safari
+    fi
+    ;;
+esac
+
 LIVE=0
 case "$URL" in
-  *youtube.com*|*youtu.be*|*/live*|ytsearch*)
+  *youtube.com*|*youtu.be*|*x.com/*|*twitter.com/*|*/live*|ytsearch*)
     if command -v yt-dlp >/dev/null 2>&1; then
       status="$(yt-dlp --no-warnings --no-playlist --socket-timeout 8 --print live_status "$URL" 2>/dev/null || true)"
       case "$status" in
