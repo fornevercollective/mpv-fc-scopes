@@ -1,4 +1,5 @@
--- fc-scopes · mpv script. RGB parade, 32-band meter, timecode, packet pipe.
+-- fc-scopes · mpv script. Three rows above the picture: RGB parade,
+-- one spectrogram with the 32 bands on it, then the timecode row.
 --
 -- Install (one file):
 --   mkdir -p ~/.config/mpv/scripts
@@ -8,12 +9,14 @@
 --   enable=yes|no     default yes
 --   live=yes|no       treat the file as a live edge
 --   parade_h=120      parade height in video pixels
---   wave_h=150        meter and timecode-box height
---   wave_w=256        meter width
+--   wave_h=150        timecode row and snowflake side
+--   wave_w=256        kept so older configs still load
 --   data_h=80         strip under the picture
 --
 -- Keys (overridable in input.conf):
---   c  toggle record     1  10s     2  30s     3  60s     h  live hop
+--   c  toggle record     1  10s     2  30s     3  60s
+--   h  live hop          r  restart the feed
+--   g  depth contrail    red/cyan motion trail on the picture
 -- Chunks: ~/Movies/fc-watch-chunks/chunk-YYYYMMDD-HHMMSS.ts
 --
 -- The filter graph is installed by this script. Do not also pass
@@ -51,8 +54,12 @@ local opts = {
     data_h = 80,
     hop = true,
     hop_behind = 8,
+    depth = false,
 }
 options.read_options(opts, 'fc-scopes')
+if os.getenv('FC_SCOPES_DEPTH') == '1' then
+    opts.depth = true
+end
 
 local ov = mp.create_osd_overlay('ass-events')
 ov.z = 10
@@ -83,60 +90,375 @@ local function has_audio()
     return aid ~= nil and aid ~= 'no'
 end
 
+-- Waves field on the sphere flake, to the right of the timecode.
+-- One flattened disc of concentric rings. Not a tower of bars, and
+-- the rings are not lifted into a stack. The combined point starts at
+-- the origin and travels along the heading. Each bearing that is
+-- actually sounding also gets its own point: left, right, far up,
+-- near down, and the two low sides. A quiet bearing draws nothing.
+-- A delayed echo walks one lobe around the rings.
+-- Drawn small, then scaled. No second spectrum: that stalled the live edge.
+local function flake_graph(side)
+    local S = math.floor(side)
+    local G = math.min(S, 64)
+    local C = math.floor(G / 2)
+    local travel = math.max(14, math.floor(G * 0.30 + 0.5))
+    local dot_r = 2.6
+    local bottom = C + math.floor(G * 0.30)
+    local function plane()
+        -- The lobe is computed once per pixel. Quiet stays 0, so silence does not crawl.
+        return table.concat({
+            string.format('st(0\\,atan2(Y-%d\\,X-%d))', C, C),
+            'st(1\\,sin(ld(0)))',
+            'st(2\\,clip((0.22-ld(1))/1.22\\,0\\,1))',
+            -- Exclusive balance. Even energy on both sides sits at 0.
+            string.format(
+                'st(7\\,clip(((lum(1\\,1)+lum(2\\,1))-(lum(4\\,1)+lum(5\\,1)))/(lum(1\\,1)+lum(2\\,1)+lum(4\\,1)+lum(5\\,1)+1)\\,-1\\,1)*%d)',
+                travel),
+            -- Mid on both channels. A full mix has it. A pure low or high tone does not.
+            'st(3\\,lum(6\\,1))',
+            string.format(
+                'st(8\\,clip((lum(3\\,1)-lum(0\\,1))/(lum(3\\,1)+lum(0\\,1)+1)*clip((16-ld(3))/16\\,0\\,1)\\,-1\\,1)*%d)',
+                travel),
+            string.format('st(4\\,floor((hypot(X-%d\\,(Y-%d)/0.82)-5)/3))', C, C),
+            'st(5\\,lum(clip(floor(clip(ld(4)\\,0\\,9)*6)\\,0\\,63)\\,0))',
+            'st(3\\,clip((ld(5)-22)/70\\,0\\,1))',
+            -- In-plane only. Far side follows the heading.
+            'st(6\\,X-ld(7)*ld(2)*0.45-(ld(5)-90)*ld(2)*0.02-ld(7)*ld(3)*0.22)',
+            string.format(
+                'st(9\\,hypot(ld(6)-(%d+ld(7)*0.16)\\,(Y-(%d-ld(8)*0.16))/0.82))',
+                C, C),
+            'st(4\\,floor((ld(9)-5)/3+0.5))',
+            -- One lobe. T is multiplied by the level, so silence is frozen.
+            'st(3\\,ld(3)*clip(cos(ld(0)-T*ld(3)*2.4)\\,0\\,1))',
+            -- Combined heading, then one point per bearing. No new registers.
+            (function()
+                local function sat(gate, x, y)
+                    return string.format(
+                        'if(gt(%s\\,48)*lt(hypot(X-(%s)\\,Y-(%s))\\,1.7)\\,255\\,',
+                        gate, x, y)
+                end
+                local t = travel
+                local pts = {
+                    sat('lum(5\\,1)', string.format('%d-lum(5\\,1)*%d/255', C, t), tostring(C)),
+                    sat('lum(1\\,1)', string.format('%d+lum(1\\,1)*%d/255', C, t), tostring(C)),
+                    sat('lum(3\\,1)', tostring(C), string.format('%d-lum(3\\,1)*%d/255', C, t)),
+                    sat('lum(0\\,1)', tostring(C), string.format('%d+lum(0\\,1)*%d/255', C, t)),
+                    sat('lum(4\\,1)',
+                        string.format('%d-lum(4\\,1)*%d/360', C, t),
+                        string.format('%d-lum(4\\,1)*%d/360', C, t)),
+                    sat('lum(2\\,1)',
+                        string.format('%d+lum(2\\,1)*%d/360', C, t),
+                        string.format('%d-lum(2\\,1)*%d/360', C, t)),
+                }
+                return table.concat(pts)
+                    .. string.format(
+                        'if(lt(hypot(X-(%d+ld(7))\\,Y-(%d-ld(8)))\\,%.2f)\\,255\\,'
+                        .. 'if(lt(abs(Y-%d)\\,1.15)*lt(abs(X-(%d+ld(7)*0.5))\\,abs(ld(7))*0.5+1.5)\\,220\\,'
+                        .. 'if(gte(ld(4)\\,0)*lt(ld(4)\\,9)'
+                        .. '*lt(abs(ld(9)-(5+ld(4)*3)-ld(3)*5)\\,0.95)'
+                        .. '*if(gt(ld(1)\\,0.08)\\,lt(abs(sin(ld(0)*10+ld(4)*1.1+T*ld(3)*2.2))\\,0.48+ld(3))\\,1)'
+                        .. '\\,140+ld(3)*90\\,0)))',
+                        C, C, dot_r, bottom, C)
+                    .. string.rep(')', #pts)
+            end)(),
+        }, '\\;')
+    end
+    local function cols(src, x, tag)
+        return string.format(
+            "[%s]crop=8:6:%d:8,scale=8:1:flags=area,lut=y='if(gt(val\\,42)\\,255\\,0)'[%s];",
+            src, x, tag)
+    end
+    -- scale=1:1 misses a bin sitting on the first column. Average the eight explicitly.
+    local avg = "geq=lum='(p(0\\,0)+p(1\\,0)+p(2\\,0)+p(3\\,0)+p(4\\,0)+p(5\\,0)+p(6\\,0)+p(7\\,0))/8',crop=1:1:0:0"
+    local function only(a, b, out)
+        return string.format(
+            '[%s]negate[n%s];[%s][n%s]blend=all_mode=multiply,%s[%s];',
+            b, out, a, out, avg, out)
+    end
+    return table.concat({
+        '[aid1]asplit[ao][af];',
+        '[af]aformat=channel_layouts=stereo,asplit[aFlake][aBars];',
+        -- The bars keep the real level. The flake is lifted so a quiet hearing still counts a source.
+        '[aFlake]volume=20dB,asplit=3[aL][aR][aSpec];',
+        '[aL]pan=mono|c0=c0,showfreqs=s=32x16:mode=bar:rate=12:fscale=log:ascale=sqrt:win_size=1024:cmode=combined:colors=0xFFFFFF,format=gray[gL];',
+        '[aR]pan=mono|c0=c1,showfreqs=s=32x16:mode=bar:rate=12:fscale=log:ascale=sqrt:win_size=1024:cmode=combined:colors=0xFFFFFF,format=gray[gR];',
+        -- One spectrum. The lobe is drawn from this row, so there is no second FFT and no echo delay in the graph.
+        '[aSpec]showfreqs=s=64x16:mode=bar:rate=12:fscale=log:ascale=sqrt:win_size=128:cmode=combined:colors=0xFFFFFF,format=gray[gSpec];',
+        '[gL]split=3[lLo][lMid][lHi];',
+        '[gR]split=3[rLo][rMid][rHi];',
+        cols('lLo', 0, 'lLoB'),
+        cols('lMid', 8, 'lMidB'),
+        cols('lHi', 16, 'lHiB'),
+        cols('rLo', 0, 'rLoB'),
+        cols('rMid', 8, 'rMidB'),
+        cols('rHi', 16, 'rHiB'),
+        '[lLoB]split=3[lLo1][lLo2][lLo3];',
+        '[rLoB]split=3[rLo1][rLo2][rLo3];',
+        '[lMidB]split=3[lMid1][lMid2][lMid3];',
+        '[rMidB]split=3[rMid1][rMid2][rMid3];',
+        '[lHiB]split=3[lHi1][lHi2][lHi3];',
+        '[rHiB]split=3[rHi1][rHi2][rHi3];',
+        only('lLo1', 'rLo1', 'cSL'),
+        only('rLo2', 'lLo2', 'cSR'),
+        only('lMid1', 'rMid1', 'mL'),
+        only('rMid2', 'lMid2', 'mR'),
+        only('lHi1', 'rHi1', 'hL'),
+        only('rHi2', 'lHi2', 'hR'),
+        '[lLo3][rLo3]blend=all_mode=darken,' .. avg .. '[cFar];',
+        '[lHi3][rHi3]blend=all_mode=darken,' .. avg .. '[cNear];',
+        '[lMid3][rMid3]blend=all_mode=darken,' .. avg .. '[cMid];',
+        "[mL][hL]blend=all_mode=addition,lut=y='clip(val\\,0\\,255)'[cL];",
+        "[mR][hR]blend=all_mode=addition,lut=y='clip(val\\,0\\,255)'[cR];",
+        '[cNear][cR][cSR][cFar][cSL][cL][cMid]hstack=inputs=7,',
+        string.format('pad=%d:%d:0:1:black[counted];', G, G),
+        string.format(
+            '[gSpec]crop=64:6:0:8,scale=64:1:flags=area,lut=y=\'clip(val\\,0\\,255)\',pad=%d:1:0:0[brow];',
+            G),
+        '[counted][brow]overlay=0:0:format=auto:eof_action=pass:repeatlast=1:shortest=0,format=gray[canvas];',
+        -- 255 is the dot. 168 is a ring. Both paint white, the dot brighter.
+        string.format(
+            "[canvas]geq=lum='%s',format=rgb24,lutrgb="
+            .. "r='if(gte(val\\,250)\\,255\\,if(gt(val\\,20)\\,clip(val+40\\,0\\,220)\\,0))':"
+            .. "g='if(gte(val\\,250)\\,255\\,if(gt(val\\,20)\\,clip(val+40\\,0\\,220)\\,0))':"
+            .. "b='if(gte(val\\,250)\\,255\\,if(gt(val\\,20)\\,clip(val+40\\,0\\,220)\\,0))'[raw];",
+            plane()),
+        string.format('[raw]scale=%d:%d:flags=bilinear[flake];', S, S),
+    })
+end
+
+-- Three rows above the picture. The middle row is one spectrogram.
+-- 32 bands lie on it, frequency vertical, the same axis as the dB
+-- panels, so a tone sits at the same height in both. New sound enters
+-- on the right and the band for that frequency reaches left from there.
+-- The dB windows themselves are not retuned.
+local HZ_BANDS = 32
+local HZ_WIN = 4096
+local DB_N = 3
+local DB_LINE = 16
+
+local function acoust_px(wave_h)
+    local h = math.floor(wave_h) - DB_LINE
+    if h < 64 then h = 64 end
+    return even(h)
+end
+
+-- showfreqs log column → fraction of Nyquist. Matches get_sx() in ffmpeg.
+local function band_frac(col)
+    local nb = HZ_WIN / 2
+    local base = HZ_BANDS - (col + 0.5)
+    if base < 1e-4 then base = 1e-4 end
+    local t = math.log(base) / math.log(HZ_BANDS)
+    local fbin = (nb - 1) * (1 - t)
+    return fbin / nb
+end
+
+-- Image row from the top. showspectrum writes bin 0 at the bottom.
+local function band_center_y(col, h)
+    local target = band_frac(col) * h
+    local span = math.log(24000 / 20) / math.log(2)
+    local best, bestd = 0, 1e9
+    for yy = 0, h - 1 do
+        local pos = (20 * math.exp(yy * span / h * math.log(2)) + 20) * h / 24000
+        local d = math.abs(pos - target)
+        if d < bestd then
+            best, bestd = yy, d
+        end
+    end
+    return h - 1 - best
+end
+
+-- geq expression: display row Y → showfreqs column. Commas already escaped.
+local function band_col_expr(h)
+    local center = {}
+    for col = 0, HZ_BANDS - 1 do
+        center[col] = band_center_y(col, h)
+    end
+    local expr = '0'
+    for col = 1, HZ_BANDS - 1 do
+        local cut = math.floor((center[col] + center[col - 1]) / 2) + 1
+        expr = string.format('if(lt(Y\\,%d)\\,%d\\,%s)', cut, col, expr)
+    end
+    return expr
+end
+
+local function db_panel_w(out_w, flake)
+    local room = out_w - flake - 200
+    if room < DB_N * 48 then
+        room = math.max(DB_N * 32, out_w - flake - 48)
+    end
+    local w = math.floor(math.min(112, room / DB_N))
+    return even(w)
+end
+
+local function bars_graph(bw, out_w, wave_h, flake)
+    local pw = db_panel_w(out_w, flake)
+    local spec_h = acoust_px(wave_h)
+    local function cell(name, db, rgb, rr, gg, bb)
+        local hex = string.format('%06X', rgb)
+        -- A hearing sits well below full scale. A window topped at 0 dBFS
+        -- left the 5 dB and 10 dB panels black. These limits put the same
+        -- lifted program in a 10, 20, and 40 dB slice. The line is ungated:
+        -- the old gate muted it whenever the spectrogram was visible.
+        local gain = db <= 5 and 5 or (db <= 10 and 3 or 2)
+        local drange = db <= 5 and 10 or (db <= 10 and 20 or 40)
+        local limit = db <= 5 and -22 or (db <= 10 and -16 or -6)
+        return string.format(
+            '[%s]asplit[s%s][w%s];'
+            .. '[s%s]volume=22dB,showspectrum=s=%dx%d:mode=combined:color=intensity:saturation=0:scale=log:fscale=log:slide=scroll:fps=12:legend=0:drange=%d:limit=%d:gain=%d,format=rgb24,'
+            .. 'lutrgb=r=\'%s\':g=\'%s\':b=\'%s\',format=yuv420p[sp%s];'
+            .. '[w%s]showwaves=s=%dx%d:mode=cline:rate=12:scale=sqrt:colors=0x%s,format=yuv420p[lw%s];'
+            .. '[sp%s][lw%s]vstack=inputs=2[db%s];',
+            name, name, name,
+            name, pw, spec_h, drange, limit, gain, rr, gg, bb, name,
+            name, pw, DB_LINE, hex, name,
+            name, name, name)
+    end
+    local ah = acoust_px(wave_h)
+    local bar_w = even(math.min(out_w, math.max(160, math.floor(out_w * 0.36))))
+    local col = band_col_expr(ah)
+    local function paint(ch, val)
+        return string.format(
+            'if(gt(X\\,%d-g((%s)\\,0)*%d/255-1)\\,%d\\,0)',
+            bar_w, col, bar_w, val)
+    end
+    return '[aBars]asplit=5[a5][a10][a20][aHz][aDet];'
+        -- Same windows. The hue moves with level: 5 dB white to red,
+        -- 10 dB gold to orange, 20 dB green to cyan.
+        .. cell('a5', 5, 0xFFFFFF,
+            'clip(val\\,0\\,255)',
+            'clip(val*(255-val)/255\\,0\\,255)',
+            'clip(val*(255-val)/255\\,0\\,255)')
+        .. cell('a10', 10, 0xD6FF4A,
+            'clip(val\\,0\\,255)',
+            'clip(val*(255-val/2)/255\\,0\\,255)',
+            'clip(val*(255-val)/500\\,0\\,255)')
+        .. cell('a20', 20, 0x66FFAA,
+            'clip(val*(255-val)/380\\,0\\,255)',
+            'clip(val*230/255\\,0\\,255)',
+            'clip(val\\,0\\,255)')
+        .. string.format(
+            '[aDet]volume=16dB,showspectrum=s=%dx%d:mode=combined:color=intensity:saturation=0:scale=log:fscale=log:slide=scroll:fps=12:legend=0:drange=90:limit=-8:gain=3,format=rgb24,'
+            .. 'lutrgb=r=\'val*40/255\':g=\'val*180/255\':b=\'val*110/255\',scale=%d:%d:flags=bilinear,format=yuv420p[spec];',
+            bw, ah, out_w, ah)
+        .. string.format(
+            '[aHz]volume=14dB,showfreqs=s=%dx96:mode=bar:rate=12:fscale=log:ascale=log:win_size=%d:cmode=combined:colors=0xFFFFFF,format=gray,scale=%d:1:flags=area,'
+            .. 'pad=%d:%d:0:0:black,format=rgba,'
+            .. 'geq=r=\'%s\':g=\'%s\':b=\'%s\':a=\'%s\'[hz];',
+            HZ_BANDS, HZ_WIN, HZ_BANDS,
+            bar_w, ah,
+            paint(0, 255), paint(0, 168), paint(0, 32), paint(0, 210))
+        .. string.format(
+            '[spec][hz]overlay=%d:0:format=auto:eof_action=pass:repeatlast=1:shortest=0[acoust];',
+            out_w - bar_w)
+        .. '[dba5][dba10][dba20]hstack=inputs=3[dbs];'
+end
+
+-- Fitted height for scale=dw:dh. Even, so the depth ghost matches the picture.
+local function fitted_h(sw, sh, dw)
+    sw = math.floor(sw or 0)
+    sh = math.floor(sh or 0)
+    if sw < 16 or sh < 16 then return nil end
+    local h = math.floor(sh * dw / sw + 0.5)
+    if h % 2 ~= 0 then h = h - 1 end
+    if h < 16 then return nil end
+    return h
+end
+
+-- Motion contrail on the picture only. Low-res R vs G+B (parade anaglyph)
+-- of the frame against a 2-frame mix, held by lagfun, added in RGB.
+-- A still pixel adds 0, so the sharp color stays. Returns a chain that
+-- consumes [vmain] and produces [vpic], or nil when the size is unknown.
+local function depth_chain(out_w, out_h)
+    -- 12 fps side branch, same overlay timing as the parade. A full-rate
+    -- blend on the picture stalled the live edge.
+    local dw = even(math.min(160, out_w))
+    return string.format(
+        '[vmain]split[vsharp][vmot];'
+        .. '[vmot]fps=12,scale=%d:-2:flags=neighbor,format=rgb24,split[vnow][vpre];'
+        .. '[vpre]tblend=all_mode=average[vavg];'
+        .. '[vnow][vavg]blend=all_mode=grainextract,split[geR][geC];'
+        .. "[geR]lutrgb=r='clip((val-148)*4\\,0\\,180)':g=0:b=0[red];"
+        .. "[geC]lutrgb=r=0:g='clip((108-val)*4\\,0\\,180)':b='clip((108-val)*4\\,0\\,180)'[cyan];"
+        .. '[red][cyan]blend=all_mode=addition,lagfun=decay=0.80,split[fcolor][fluma];'
+        .. "[fluma]format=gray,lut=c0='min(val*2\\,120)'[alpha];"
+        .. '[fcolor]format=rgb24[fc];'
+        .. '[fc][alpha]alphamerge,scale=%d:%d:flags=bilinear[dghost];'
+        .. '[vsharp][dghost]overlay=0:0:format=auto:eof_action=pass:repeatlast=1:shortest=0[vpic];',
+        dw, out_w, out_h)
+end
+
 -- Picture width in, padded height out. No scale2ref, no setpts.
-local function build_graph(vw)
+local function build_graph(vw, vh)
     local out_w = even(vw)
     local scope_w = even(math.min(640, out_w))
     local parade_h = math.floor(opts.parade_h)
     local wave_h = math.floor(opts.wave_h)
-    local wave_w = math.min(math.floor(opts.wave_w), out_w)
+    local flake = math.min(wave_h, out_w)
     local data_h = math.floor(opts.data_h)
-    local scope_top = parade_h + wave_h
-    local scope_pad = scope_top + data_h
     local audio = has_audio()
+    local line_px = audio and acoust_px(wave_h) or 0
+    local scope_top = line_px + parade_h + wave_h
+    local scope_pad = scope_top + data_h
     local head = ''
     local tail = '[mid]format=yuv420p[vo]'
     if audio then
-        head = string.format(
-            '[aid1]asplit[ao][af];[af]showfreqs=s=32x%d:mode=bar:rate=30:fscale=log:ascale=sqrt:win_size=1024:cmode=combined:colors=0x66FFAA,scale=%d:%d:flags=neighbor[wave];',
-            wave_h, wave_w, wave_h
-        )
+        head = flake_graph(flake) .. bars_graph(scope_w, out_w, wave_h, flake)
         tail = string.format(
-            '[mid][wave]overlay=0:%d:format=auto:eof_action=pass:repeatlast=1:shortest=0[vo]',
-            parade_h
+            '[mid][acoust]overlay=0:%d:format=auto:eof_action=pass:repeatlast=1:shortest=0[m1];'
+            .. '[m1][dbs]overlay=0:%d:format=auto:eof_action=pass:repeatlast=1:shortest=0[m2];'
+            .. '[m2][flake]overlay=%d:%d:format=auto:eof_action=pass:repeatlast=1:shortest=0[vo]',
+            parade_h, parade_h + line_px,
+            out_w - flake, parade_h + line_px
         )
     end
+    local out_h = opts.depth and fitted_h(vw, vh, out_w) or nil
+    local depth = (out_h and depth_chain(out_w, out_h)) or ''
+    local pic = depth == '' and '[vmain]' or '[vpic]'
+    local scale = out_h and string.format('scale=%d:%d', out_w, out_h)
+        or string.format('scale=%d:-2', out_w)
     local vid = string.format(
-        '[vid1]scale=%d:-2:flags=bilinear,split[vmain][vscope];[vscope]fps=12,scale=%d:-2:flags=bilinear,format=rgb24,waveform=f=color:d=parade:c=7:m=column:r=0:g=green:i=0.6[scope];[scope]scale=%d:%d:flags=bilinear[parade];[vmain]pad=iw:ih+%d:0:%d:black[base];[base][parade]overlay=0:0:format=auto:eof_action=pass:repeatlast=1:shortest=0[mid];',
-        out_w, scope_w, out_w, parade_h, scope_pad, scope_top
+        '[vid1]%s:flags=bilinear,split[vmain][vscope];[vscope]fps=12,scale=%d:-2:flags=bilinear,format=rgb24,waveform=f=color:d=parade:c=7:m=column:r=0:g=green:i=0.6[scope];[scope]scale=%d:%d:flags=bilinear[parade];%s%spad=iw:ih+%d:0:%d:black[base];[base][parade]overlay=0:0:format=auto:eof_action=pass:repeatlast=1:shortest=0[mid];',
+        scale, scope_w, out_w, parade_h, depth, pic, scope_pad, scope_top
     )
     return head .. vid .. tail
 end
 
 -- Decoder width when it exists. demux-w is only the early hint so the
 -- graph is installed in on_preloaded, before the VO compiles an unscoped frame.
-local function video_width()
-    local dec = mp.get_property_number('video-dec-params/w')
-    if dec and dec >= 16 then return dec, 'dec' end
+local function video_size()
+    local function pair(w, h, src)
+        w = tonumber(w) or 0
+        h = tonumber(h) or 0
+        if w < 16 then return nil, nil, nil end
+        if h < 16 then h = nil end
+        return w, h, src
+    end
+    local dw = mp.get_property_number('video-dec-params/w')
+    local dh = mp.get_property_number('video-dec-params/h')
+    if dw and dw >= 16 then return pair(dw, dh, 'dec') end
     local tracks = mp.get_property_native('track-list') or {}
     for i = 1, #tracks do
         local t = tracks[i]
         if t.type == 'video' then
             local w = tonumber(t['demux-w'] or t['codec-w'] or 0) or 0
-            if w >= 16 then return w, 'demux' end
+            local h = tonumber(t['demux-h'] or t['codec-h'] or 0) or 0
+            if w >= 16 then return pair(w, h, 'demux') end
         end
     end
     local vw = mp.get_property_number('video-params/w')
         or mp.get_property_number('width')
-    if vw and vw >= 16 then return vw, 'params' end
-    return nil, nil
+    local vh = mp.get_property_number('video-params/h')
+        or mp.get_property_number('height')
+    if vw and vw >= 16 then return pair(vw, vh, 'params') end
+    return nil, nil, nil
 end
 
 local function apply_graph()
     if applying or not opts.enable then return end
-    local vw, src = video_width()
+    local vw, vh, src = video_size()
     if not vw then return end
-    local graph = build_graph(vw)
+    local graph = build_graph(vw, vh)
     if mp.get_property('lavfi-complex') == graph then
         graph_for = vw
         return
@@ -150,9 +472,17 @@ local function apply_graph()
         mp.msg.error('fc-scopes lavfi-complex failed: ' .. tostring(err))
         return
     end
+    local fw = even(vw)
+    local fl = math.min(math.floor(opts.wave_h), fw)
+    local dbw = has_audio() and (db_panel_w(fw, fl) * DB_N) or 0
+    local depth = 'off'
+    if opts.depth then
+        depth = fitted_h(vw, vh, fw) and 'on' or 'wait'
+    end
     mp.msg.info(string.format(
-        'fc-scopes on %dx? parade %d wave %d data %d (%s)',
-        even(vw), opts.parade_h, opts.wave_h, opts.data_h, src
+        'fc-scopes on %dx? acoust %d bands %d db %d parade %d wave %d data %d depth %s (%s)',
+        fw, has_audio() and acoust_px(opts.wave_h) or 0, has_audio() and HZ_BANDS or 0,
+        dbw, opts.parade_h, opts.wave_h, opts.data_h, depth, src
     ))
 end
 
@@ -218,6 +548,12 @@ local hop_msg_until = 0
 local hopped_file = false
 local stall_pos = nil
 local stall_wall = nil
+local chapter_cache_n = -1
+local chapter_cache = {}
+local chapters_notified = -1
+local chapter_flash = ''
+local chapter_flash_until = 0
+local feed_restarts = 0
 
 local function at_live_edge()
     if opts.live then return true end
@@ -328,6 +664,82 @@ local function reset_lock()
     stall_wall = nil
 end
 
+-- Chapters are the ones lavf/ffmpeg put on the feed (mpv chapter-list).
+-- "Passed" is how many of those starts the playhead has reached.
+local function chapter_state(pos)
+    local nprop = mp.get_property_number('chapters') or 0
+    if nprop ~= chapter_cache_n then
+        chapter_cache = mp.get_property_native('chapter-list') or {}
+        chapter_cache_n = nprop
+    end
+    local list = chapter_cache
+    local total = #list
+    if total == 0 then
+        total = nprop
+    end
+    pos = pos or mp.get_property_number('time-pos') or 0
+    local passed, title = 0, nil
+    if #list > 0 then
+        for i = 1, #list do
+            local t = tonumber(list[i].time) or 0
+            if t <= pos + 0.05 then
+                passed = i
+                title = list[i].title
+            end
+        end
+    else
+        local idx = mp.get_property_number('chapter')
+        if idx and idx >= 0 then
+            passed = idx + 1
+        end
+    end
+    return passed, total, title
+end
+
+local function note_chapters(pos)
+    local passed, total, title = chapter_state(pos)
+    local fresh = chapters_notified < 0
+    if fresh and (pos == nil or pos < 0.3) then
+        return passed, total
+    end
+    if fresh or passed > chapters_notified then
+        local msg = string.format('chapters passed %d/%d', passed, total)
+        if (not fresh) and title and title ~= '' then
+            msg = msg .. '  ' .. title
+        end
+        mp.msg.info(msg)
+        chapter_flash = msg
+        chapter_flash_until = mp.get_time() + 4
+        chapters_notified = passed
+    end
+    return passed, total
+end
+
+-- Reopen the same URL. A stalled live edge does not grow by seeking.
+local function restart_feed(why)
+    local now = mp.get_time()
+    if why ~= 'key' and (now - hop_at) < 8 then return end
+    if why ~= 'key' and feed_restarts >= 3 then
+        mp.msg.info('feed restart hold')
+        return
+    end
+    local path = mp.get_property('path')
+    if not path or path == '' then return end
+    local pos = mp.get_property_number('time-pos')
+    local passed, total = chapter_state(pos)
+    hop_at = now
+    feed_restarts = feed_restarts + 1
+    if rec_file then stop_chunk() end
+    hop_msg = string.format('restart ch %d/%d', passed, total)
+    hop_msg_until = now + 4
+    mp.msg.info(string.format('feed restart chapters passed %d/%d', passed, total))
+    hopped_file = false
+    chapter_cache_n = -1
+    chapters_notified = -1
+    reset_lock()
+    mp.commandv('loadfile', path, 'replace')
+end
+
 -- Jump to the newest media we have. A known DVR end wins. Otherwise the
 -- demuxer cache head. If nothing is ahead, reopen the URL so HLS starts
 -- at the producer's live edge again. cache-pause stays off.
@@ -371,9 +783,11 @@ local function hop_live(why)
     end
     local path = mp.get_property('path')
     if path and path ~= '' then
+        local passed, total = chapter_state(pos)
         if rec_file then stop_chunk() end
         mp.commandv('loadfile', path, 'replace')
-        note('reload')
+        note(string.format('reload ch %d/%d', passed, total))
+        mp.msg.info(string.format('feed restart chapters passed %d/%d', passed, total))
         return
     end
     note('no edge')
@@ -389,14 +803,15 @@ local function maybe_auto_hop(pos, paused, caching)
     end
     local dur = mp.get_property_number('duration')
     local rem = mp.get_property_number('time-remaining')
-    local buf = mp.get_property_number('demuxer-cache-duration') or 0
     -- A live DVR often opens at the start. That is not the edge, so the
     -- hop has to run before at_live_edge() becomes true.
     local behind = dur and rem and rem > (opts.hop_behind or 8)
     local liveish = opts.live or at_live_edge()
     if not liveish then return end
-    if not hopped_file and pos > 0.4 and (behind or buf >= 5) then
-        hop_live(behind and 'behind' or 'open')
+    -- A full cache is not a reason to seek. That seek dumped a live edge
+    -- that was already within hop_behind. Only a late DVR seeks.
+    if not hopped_file and pos > 0.4 and behind then
+        hop_live('behind')
         return
     end
     if stall_pos == nil or math.abs(pos - stall_pos) >= 0.15 then
@@ -405,7 +820,7 @@ local function maybe_auto_hop(pos, paused, caching)
     end
     if stall_wall and (now - stall_wall) >= 2.5 then
         stall_pos, stall_wall = pos, now
-        hop_live('stall')
+        restart_feed('stall')
     end
 end
 
@@ -523,7 +938,6 @@ local function update()
     if scale > 4 then scale = 4 end
     local parade_h = math.floor(opts.parade_h * scale)
     local wave_h = math.floor((opts.parade_h + opts.wave_h) * scale) - parade_h
-    local wave_w = math.floor(opts.wave_w * scale)
     local data_h = math.floor(opts.data_h * scale)
     local live = at_live_edge()
     local tc = fmt_tc(pos or 0, fps)
@@ -538,10 +952,18 @@ local function update()
         last_state = state
     end
 
-    local box_y = mt + parade_h
+    local acoust_h = math.floor((has_audio() and acoust_px(opts.wave_h) or 0) * scale)
+    local box_y = mt + acoust_h + parade_h
     local box_h = wave_h
-    local text_x = ml + wave_w
-    local text_w = math.max(80, fw - wave_w - math.floor(16 * scale))
+    local flake = box_h
+    local src_w = even(vw)
+    local db_one = 0
+    if has_audio() then
+        db_one = math.floor(db_panel_w(src_w, math.min(math.floor(opts.wave_h), src_w)) * scale)
+    end
+    local db_block = db_one * DB_N
+    local text_x = ml + db_block
+    local text_w = math.max(80, fw - flake - db_block - math.floor(16 * scale))
     local clock_fs = text_fs(digits, text_w, math.max(28, box_h - math.floor(8 * scale)), 22)
     local digit_y = box_y + box_h - clock_fs - math.floor(4 * scale)
 
@@ -558,37 +980,88 @@ local function update()
     if home ~= '' and chunk_dir:sub(1, #home) == home then
         shown_dir = '~' .. chunk_dir:sub(#home + 1)
     end
-    local feed = string.format('%s  %s  %s', state, zulu(), stats)
+    local ch_passed, ch_total = note_chapters(pos)
+    local feed = string.format('%s  %s  ch %d/%d  %s', state, zulu(), ch_passed, ch_total, stats)
     local keys = string.format(
-        'PIPE  [c] toggle   [1] 10s   [2] 30s   [3] 60s   [h] hop   %s   %s',
-        pipe, shown_dir
+        'PIPE  [c] toggle   [1] 10s   [2] 30s   [3] 60s   [h] hop   [g] %s   %s   %s',
+        opts.depth and 'DEPTH' or 'depth', pipe, shown_dir
     )
     if mp.get_time() < hop_msg_until and hop_msg ~= '' then
         keys = 'HOP ' .. hop_msg .. '   ' .. keys
+    end
+    if mp.get_time() < chapter_flash_until and chapter_flash ~= '' then
+        keys = chapter_flash .. '   ' .. keys
     end
 
     local data_y = mt + fh - data_h
     local data_fs = text_fs(keys, math.max(80, fw - math.floor(24 * scale)), math.max(16, math.floor(data_h * 0.34)), 13)
 
     local ass = assdraw.ass_new()
-    local band_w = wave_w / 32
-    for i = 1, 31 do
-        local x = math.floor(i * band_w)
+    if acoust_h > 8 then
         ass:new_event()
-        ass:an(7)
-        ass:pos(ml + x, box_y)
+        ass:an(1)
+        ass:pos(ml + math.floor(8 * scale), mt + parade_h + acoust_h - math.floor(4 * scale))
         ass:append(string.format(
-            '{\\bord0\\shad0\\1c&H3A3A3A&\\1a&H20&\\p1}m 0 0 l 1 0 l 1 %d l 0 %d{\\p0}',
-            box_h, box_h
+            '{\\bord0\\shad0\\fnMenlo\\fs%d\\1c&H97DC3D&}Hz',
+            math.max(12, math.min(18, math.floor(acoust_h * 0.16)))
         ))
     end
+    if db_one > 8 then
+        local db_names = { '5dB', '10dB', '20dB' }
+        local db_cols = { '&HFFFFFF&', '&H4AFFD6&', '&HAAFF66&' }
+        local fs = math.max(11, math.floor(math.min(db_one, box_h) * 0.16))
+        for i = 0, DB_N - 1 do
+            ass:new_event()
+            ass:an(7)
+            ass:pos(ml + db_one * i + math.floor(6 * scale), box_y + math.floor(4 * scale))
+            ass:append(string.format(
+                '{\\bord0\\shad0\\fnMenlo\\fs%d\\1c%s}%s',
+                fs, db_cols[i + 1], db_names[i + 1]
+            ))
+        end
+    end
+    local fx = ml + fw - flake
+    local cx = flake / 2
+    local cy = flake / 2
+    local rad = flake * 0.42
+    local function flake_pt(i, t)
+        local a = -math.pi / 2 + (i % 6) * math.pi / 3
+        return cx + math.cos(a) * rad * t, cy + math.sin(a) * rad * t
+    end
+    -- Clock plate first, and only as wide as the digits, so it cannot
+    -- cover the flake. The rings are a stroke: a filled hex hides the arms.
     ass:new_event()
     ass:an(7)
     ass:pos(text_x, box_y)
     ass:append('{\\bord0\\shad0\\1c&H000000&\\1a&H00&}')
     ass:draw_start()
-    ass:rect_cw(0, 0, fw - wave_w, box_h)
+    ass:rect_cw(0, 0, math.max(1, fw - flake - db_block), box_h)
     ass:draw_stop()
+    ass:new_event()
+    ass:an(7)
+    ass:pos(fx, box_y)
+    ass:append('{\\bord1\\shad0\\1a&HFF&\\3c&H8A8A8A&\\3a&H00&\\p1}')
+    -- Concentric hex only. Spokes from the center read as a Y and cover the halo.
+    for _, t in ipairs({ 0.28, 0.52, 0.76, 1 }) do
+        for i = 0, 6 do
+            local x, y = flake_pt(i, t)
+            local op = (i == 0) and 'm' or 'l'
+            ass:append(string.format('%s %d %d ', op, math.floor(x), math.floor(y)))
+        end
+    end
+    ass:append('{\\p0}')
+    local flake_names = { 'NEAR', 'R', 'SR', 'FAR', 'SL', 'L' }
+    local flake_fs = math.max(11, math.floor(flake * 0.085))
+    for i = 0, 5 do
+        local x, y = flake_pt(i, 0.84)
+        ass:new_event()
+        ass:an(5)
+        ass:pos(fx + math.floor(x), box_y + math.floor(y))
+        ass:append(string.format(
+            '{\\bord0\\shad0\\fnMenlo\\fs%d\\1c&H8A8A8A&}%s',
+            flake_fs, flake_names[i + 1]
+        ))
+    end
     ass:new_event()
     ass:an(7)
     ass:pos(text_x + math.floor(12 * scale), digit_y)
@@ -634,11 +1107,14 @@ mp.observe_property('pause', 'bool', function()
     update()
 end)
 mp.observe_property('video-dec-params/w', 'number', apply_graph)
+mp.observe_property('video-dec-params/h', 'number', apply_graph)
 mp.observe_property('track-list', 'native', apply_graph)
 mp.register_event('seek', update)
 mp.register_event('playback-restart', update)
 mp.register_event('file-loaded', function()
     hopped_file = false
+    chapter_cache_n = -1
+    chapters_notified = -1
     reset_lock()
     ensure_chunk_dir()
     apply_graph()
@@ -649,6 +1125,14 @@ mp.add_key_binding('1', 'chunk-10', function() start_chunk(10) end)
 mp.add_key_binding('2', 'chunk-30', function() start_chunk(30) end)
 mp.add_key_binding('3', 'chunk-60', function() start_chunk(60) end)
 mp.add_key_binding('h', 'live-hop', function() hop_live('key') end)
+mp.add_key_binding('r', 'feed-restart', function() restart_feed('key') end)
+mp.add_key_binding('g', 'depth-toggle', function()
+    opts.depth = not opts.depth
+    apply_graph()
+    mp.osd_message(opts.depth and 'depth on' or 'depth off', 1)
+    mp.msg.info(opts.depth and 'depth on' or 'depth off')
+    update()
+end)
 mp.observe_property('eof-reached', 'bool', function(_, val)
     if not val or not opts.live or not opts.hop then return end
     if eof_reloads >= 2 then
