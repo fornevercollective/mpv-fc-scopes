@@ -338,7 +338,10 @@ local function bars_graph(bw, out_w, wave_h, flake)
             'clip(val*230/255\\,0\\,255)',
             'clip(val\\,0\\,255)')
         .. string.format(
-            '[aDet]volume=16dB,showspectrum=s=%dx%d:mode=combined:color=intensity:saturation=0:scale=log:fscale=log:slide=scroll:fps=12:legend=0:drange=90:limit=-8:gain=3,format=rgb24,'
+            -- 150 Hz to 16 kHz, Hamming window. A signature whistle and a
+            -- speech formant both live in that band, and a click stays a
+            -- vertical strike. The 5/10/20 dB windows above are not retuned.
+            '[aDet]volume=16dB,showspectrum=s=%dx%d:mode=combined:color=intensity:saturation=0:scale=log:fscale=log:slide=scroll:fps=12:win_func=hamming:start=150:stop=16000:legend=0:drange=90:limit=-8:gain=3,format=rgb24,'
             .. 'lutrgb=r=\'val*40/255\':g=\'val*180/255\':b=\'val*110/255\',scale=%d:%d:flags=bilinear,format=yuv420p[spec];',
             bw, ah, out_w, ah)
         .. string.format(
@@ -388,6 +391,23 @@ local function depth_chain(out_w, out_h)
         dw, out_w, out_h)
 end
 
+-- One spectrogram. The parade, the three dB spectra, the 32-band
+-- plane, and the disc geq drop frames on a live edge and the clock
+-- falls behind. The clock row stays, drawn by the OSD.
+local function live_acoust(out_w, wave_h)
+    local ah = acoust_px(wave_h)
+    return string.format(
+        '[aid1]asplit[ao][af];'
+        .. '[af]aformat=channel_layouts=stereo,volume=16dB,'
+        .. 'showspectrum=s=%dx%d:mode=combined:color=intensity:saturation=0:'
+        .. 'scale=log:fscale=log:slide=scroll:fps=12:win_func=hamming:'
+        .. 'start=150:stop=16000:legend=0:drange=90:limit=-8:gain=3,'
+        .. 'format=rgb24,lutrgb='
+        .. 'r=\'val*40/255\':g=\'val*180/255\':b=\'val*110/255\','
+        .. 'scale=%d:%d:flags=bilinear,format=yuv420p[acoust];',
+        out_w, ah, out_w, ah)
+end
+
 -- Picture width in, padded height out. No scale2ref, no setpts.
 local function build_graph(vw, vh)
     local out_w = even(vw)
@@ -402,6 +422,14 @@ local function build_graph(vw, vh)
     local scope_pad = scope_top + data_h
     local head = ''
     local tail = '[mid]format=yuv420p[vo]'
+    if audio and opts.live then
+        local top = line_px + wave_h
+        local pad = top + data_h
+        return live_acoust(out_w, wave_h) .. string.format(
+            '[vid1]scale=%d:-2:flags=bilinear,pad=iw:ih+%d:0:%d:black[base];'
+            .. '[base][acoust]overlay=0:0:format=auto:eof_action=pass:repeatlast=1:shortest=0[vo]',
+            out_w, pad, top)
+    end
     if audio then
         head = flake_graph(flake) .. bars_graph(scope_w, out_w, wave_h, flake)
         tail = string.format(
@@ -757,8 +785,6 @@ local function hop_live(why)
     reset_lock()
     pcall(mp.set_property_bool, 'cache-pause', false)
     pcall(mp.set_property_bool, 'cache-pause-initial', false)
-    pcall(mp.set_property_number, 'cache-secs', 6)
-    pcall(mp.set_property_number, 'demuxer-readahead-secs', 3)
 
     local function note(text)
         hop_msg = text
@@ -766,9 +792,16 @@ local function hop_live(why)
         mp.msg.info('live hop ' .. text)
     end
 
-    if dur and dur > 1 and rem and rem > 1.5 then
-        mp.commandv('seek', string.format('%.3f', math.max(0, dur - 0.4)), 'absolute+keyframes')
+    -- Stop 5s short. Seeking to the last fraction of a second skips
+    -- and then the cache runs dry.
+    local cushion = 5
+    if dur and dur > 1 and rem and rem > cushion + 1 then
+        mp.commandv('seek', string.format('%.3f', math.max(0, dur - cushion)), 'absolute+keyframes')
         note(string.format('dvr +%.0fs', rem))
+        return
+    end
+    if rem and rem <= cushion + 1 then
+        note('edge')
         return
     end
     if cache_time and pos and (cache_time - pos) > 0.8 then
@@ -805,7 +838,8 @@ local function maybe_auto_hop(pos, paused, caching)
     local rem = mp.get_property_number('time-remaining')
     -- A live DVR often opens at the start. That is not the edge, so the
     -- hop has to run before at_live_edge() becomes true.
-    local behind = dur and rem and rem > (opts.hop_behind or 8)
+    -- An 8s buffer is the live edge, not a reason to seek.
+    local behind = dur and rem and rem > math.max(30, opts.hop_behind or 8)
     local liveish = opts.live or at_live_edge()
     if not liveish then return end
     -- A full cache is not a reason to seek. That seek dumped a live edge
@@ -849,6 +883,35 @@ local function hold_edge()
         pcall(mp.set_property_bool, 'cache-pause', true)
         pcall(mp.set_property_number, 'cache-pause-wait', 0.4)
     end
+end
+
+-- acoust-scribe.sh writes this. Four doom-style seats, refreshed once a second.
+local scribe_cache = nil
+local scribe_at = 0
+local function scribe_seats()
+    local now = mp.get_time()
+    if scribe_cache and (now - scribe_at) < 1 then
+        return scribe_cache
+    end
+    scribe_at = now
+    local f = io.open('/tmp/fc-scribe.json', 'r')
+    if not f then
+        scribe_cache = nil
+        return nil
+    end
+    local body = f:read('*a') or ''
+    f:close()
+    local out = {}
+    for lang, text in body:gmatch('"(%w+)"%s*:%s*"([^"]*)"') do
+        text = text:gsub('\\n', ' '):gsub('\\"', '"'):gsub('\\\\', '\\')
+        if text ~= '' then out[lang] = text end
+    end
+    if not out.en then
+        scribe_cache = nil
+        return nil
+    end
+    scribe_cache = out
+    return out
 end
 
 local function update()
@@ -936,8 +999,9 @@ local function update()
     local scale = (vw > 16) and (fw / vw) or 1
     if scale < 0.25 then scale = 0.25 end
     if scale > 4 then scale = 4 end
-    local parade_h = math.floor(opts.parade_h * scale)
-    local wave_h = math.floor((opts.parade_h + opts.wave_h) * scale) - parade_h
+    local parade_h = opts.live and 0 or math.floor(opts.parade_h * scale)
+    local wave_h = opts.live and math.floor(opts.wave_h * scale)
+        or (math.floor((opts.parade_h + opts.wave_h) * scale) - parade_h)
     local data_h = math.floor(opts.data_h * scale)
     local live = at_live_edge()
     local tc = fmt_tc(pos or 0, fps)
@@ -1090,6 +1154,26 @@ local function update()
         '{\\bord0\\shad0\\fnMenlo\\fs%d\\1c&H66FFAA&}%s',
         data_fs, keys
     ))
+    -- Four seats, same order as the elffin doom footer: source plus three
+    -- local translations. Written by acoust-scribe.sh. Empty until it runs.
+    local seat = scribe_seats()
+    if seat then
+        local langs = { 'en', 'fr', 'es', 'ja' }
+        local col = math.floor(fw / 4)
+        local fs = math.max(13, math.min(18, math.floor(16 * scale)))
+        for i = 1, 4 do
+            local lang = langs[i]
+            local text = seat[lang] or ''
+            if #text > 42 then text = text:sub(1, 41) .. '…' end
+            ass:new_event()
+            ass:an(1)
+            ass:pos(ml + col * (i - 1) + math.floor(8 * scale), data_y - math.floor(4 * scale))
+            ass:append(string.format(
+                '{\\bord1\\shad0\\fnMenlo\\fs%d\\3c&H000000&\\1c&HFFFFFF&}[%s] %s',
+                fs, lang, text
+            ))
+        end
+    end
 
     ov.res_x = w
     ov.res_y = h
