@@ -68,7 +68,7 @@ fi
 
 # The default YouTube web client hands mpv HLS segments that return 403
 # at the live edge. ffmpeg then skips them and the picture pauses.
-# The android client keeps those segments readable.
+# android_vr still has the formats. The plain android client often does not.
 case "$URL" in
   *youtube.com*|*youtu.be*)
     args+=(--ytdl-raw-options-add='extractor-args=youtube:player_client=android_vr')
