@@ -5,6 +5,17 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 URL="${1:?usage: play.sh URL-or-file}"
 
+# YouTube media hosts refuse ffmpeg. The suite proxy resolves a direct
+# feed and opens mpv on 127.0.0.1, which is the same path as fcs watch.
+case "$URL" in
+  *youtube.com*|*youtu.be*)
+    _grok="${FC_MEDIA_DIR:-$HOME/Projects/grok-build}"
+    if [[ -f "$_grok/scripts/launch-watch.sh" ]]; then
+      exec bash "$_grok/scripts/launch-watch.sh" popout "$URL"
+    fi
+    ;;
+esac
+
 # X broadcasts and media tabs need a logged-in browser. Safari is the
 # same default the watch pop-out uses when no cookie env is set.
 case "$URL" in
@@ -60,7 +71,7 @@ fi
 # The android client keeps those segments readable.
 case "$URL" in
   *youtube.com*|*youtu.be*)
-    args+=(--ytdl-raw-options-add='extractor-args=youtube:player_client=android')
+    args+=(--ytdl-raw-options-add='extractor-args=youtube:player_client=android_vr')
     ;;
 esac
 

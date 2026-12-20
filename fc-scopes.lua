@@ -576,6 +576,7 @@ local hop_msg_until = 0
 local hopped_file = false
 local stall_pos = nil
 local stall_wall = nil
+local dry_since = nil
 local chapter_cache_n = -1
 local chapter_cache = {}
 local chapters_notified = -1
@@ -690,6 +691,7 @@ local function reset_lock()
     last_state = nil
     stall_pos = nil
     stall_wall = nil
+    dry_since = nil
 end
 
 -- Chapters are the ones lavf/ffmpeg put on the feed (mpv chapter-list).
@@ -768,9 +770,9 @@ local function restart_feed(why)
     mp.commandv('loadfile', path, 'replace')
 end
 
--- Jump to the newest media we have. A known DVR end wins. Otherwise the
--- demuxer cache head. If nothing is ahead, reopen the URL so HLS starts
--- at the producer's live edge again. cache-pause stays off.
+-- Jump toward the newest media, but stop short of the head. Seeking to
+-- the last fraction of a second empties the cache, and a live playlist
+-- then pauses on every segment. The cache size is left alone.
 local function hop_live(why)
     local now = mp.get_time()
     if why ~= 'key' and why ~= 'eof' and (now - hop_at) < 8 then return end
@@ -780,11 +782,10 @@ local function hop_live(why)
     local rem = mp.get_property_number('time-remaining')
     local buf = mp.get_property_number('demuxer-cache-duration') or 0
     local cache_time = mp.get_property_number('demuxer-cache-time')
+    local cushion = 12
     hop_at = now
     hopped_file = true
     reset_lock()
-    pcall(mp.set_property_bool, 'cache-pause', false)
-    pcall(mp.set_property_bool, 'cache-pause-initial', false)
 
     local function note(text)
         hop_msg = text
@@ -792,25 +793,24 @@ local function hop_live(why)
         mp.msg.info('live hop ' .. text)
     end
 
-    -- Stop 5s short. Seeking to the last fraction of a second skips
-    -- and then the cache runs dry.
-    local cushion = 5
     if dur and dur > 1 and rem and rem > cushion + 1 then
         mp.commandv('seek', string.format('%.3f', math.max(0, dur - cushion)), 'absolute+keyframes')
         note(string.format('dvr +%.0fs', rem))
         return
     end
-    if rem and rem <= cushion + 1 then
+    if dur and rem and rem <= cushion + 1 then
+        pcall(mp.set_property_bool, 'cache-pause', true)
+        pcall(mp.set_property_number, 'cache-pause-wait', 1.5)
         note('edge')
         return
     end
-    if cache_time and pos and (cache_time - pos) > 0.8 then
-        mp.commandv('seek', string.format('%.3f', cache_time - 0.25), 'absolute+keyframes')
+    if cache_time and pos and (cache_time - pos) > cushion + 0.5 then
+        mp.commandv('seek', string.format('%.3f', cache_time - cushion), 'absolute+keyframes')
         note(string.format('edge +%.1fs', cache_time - pos))
         return
     end
-    if buf > 0.8 then
-        mp.commandv('seek', string.format('%.3f', math.max(0.3, buf - 0.25)), 'relative+keyframes')
+    if buf > cushion + 0.5 then
+        mp.commandv('seek', string.format('%.3f', math.max(0.3, buf - cushion)), 'relative+keyframes')
         note(string.format('edge +%.1fs', buf))
         return
     end
@@ -832,13 +832,31 @@ local function maybe_auto_hop(pos, paused, caching)
     local now = mp.get_time()
     if caching then
         stall_pos, stall_wall = nil, nil
+        -- A live playlist that 403s the next segment sits on Buffering
+        -- with an empty cache. Reopen it. A recording is a file, and a
+        -- slow start there is not a dead segment.
+        if opts.live then
+            local cache = mp.get_property_number('demuxer-cache-duration') or 0
+            if cache < 0.4 then
+                if not dry_since then
+                    dry_since = now
+                elseif (now - dry_since) >= 4 then
+                    dry_since = nil
+                    restart_feed('dry')
+                end
+            else
+                dry_since = nil
+            end
+        end
         return
     end
+    dry_since = nil
     local dur = mp.get_property_number('duration')
     local rem = mp.get_property_number('time-remaining')
     -- A live DVR often opens at the start. That is not the edge, so the
     -- hop has to run before at_live_edge() becomes true.
-    -- An 8s buffer is the live edge, not a reason to seek.
+    -- Already within half a minute, with the stream's own buffer, is the
+    -- stable edge. Hopping the rest of the way runs the cache dry.
     local behind = dur and rem and rem > math.max(30, opts.hop_behind or 8)
     local liveish = opts.live or at_live_edge()
     if not liveish then return end
@@ -850,6 +868,9 @@ local function maybe_auto_hop(pos, paused, caching)
     end
     if stall_pos == nil or math.abs(pos - stall_pos) >= 0.15 then
         stall_pos, stall_wall = pos, now
+        if feed_restarts > 0 and (now - hop_at) > 20 then
+            feed_restarts = 0
+        end
         return
     end
     if stall_wall and (now - stall_wall) >= 2.5 then
@@ -879,9 +900,9 @@ local function hold_edge()
     pcall(mp.set_property, 'keep-open', 'yes')
     local rem = mp.get_property_number('time-remaining')
     local dur = mp.get_property_number('duration')
-    if dur and rem and rem < 4 then
+    if dur and rem and rem < 20 then
         pcall(mp.set_property_bool, 'cache-pause', true)
-        pcall(mp.set_property_number, 'cache-pause-wait', 0.4)
+        pcall(mp.set_property_number, 'cache-pause-wait', 3)
     end
 end
 
